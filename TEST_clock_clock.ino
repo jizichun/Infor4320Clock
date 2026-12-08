@@ -63,21 +63,6 @@ void releaseMotors() {
   digitalWrite(LATCH_PIN, HIGH);
 }
 
-// Gives you time to point both hands at 12, then locks them in place.
-void waitForManualZero() {
-  releaseMotors();
-  Serial.println("Point both hands at 12. Seconds left:");
-
-  for (int seconds = SETUP_SECONDS; seconds > 0; seconds--) {
-    Serial.println(seconds);
-    delay(1000);
-  }
-
-  writeMotorOutputs();  // Turn the coils back on
-  Serial.println("Hands locked. Let go.");
-  delay(2000);
-}
-
 // Moves one hand a single step. clockwise: 1 = clockwise, -1 = counterclockwise.
 void advanceMotor(uint8_t motor, int clockwise) {
   phase[motor] = (phase[motor] + DIRECTION[motor] * clockwise + 8) % 8;
@@ -210,7 +195,6 @@ void setup() {
   digitalWrite(CLOCK_PIN, LOW);
   digitalWrite(LATCH_PIN, LOW);
 
-  waitForManualZero();
   fineTuneZero();
 }
 
