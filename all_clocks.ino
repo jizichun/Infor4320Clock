@@ -20,9 +20,9 @@ const uint8_t NUM_CLOCKS = 6;
 // For each clock, its place in the daisy chain (0 = board wired to the Pico).
 // If the wrong clock moves during setup, change the numbers here.
 const uint8_t CHAIN_PLACE[NUM_CLOCKS] = {
-  0, 1,
-  2, 3,
-  4, 5
+  0, 5,
+  1, 4,
+  2, 3
 };
 
 // Motor 1: QA-QD
@@ -40,7 +40,8 @@ const int STEPS_PER_REV = 120;
 
 // Speed: 20 seconds/revolution. Lower is faster.
 const unsigned long REVOLUTION_US = 20000000UL;
-const unsigned long STEP_INTERVAL_US = REVOLUTION_US / STEPS_PER_REV;
+// Hands move a full step (2 half-steps) at a time, so each move gets twice as long.
+const unsigned long MOVE_INTERVAL_US = REVOLUTION_US / STEPS_PER_REV * 2;
 
 const unsigned long HOLD_DURATION_MS = 3000;  // Pause on each number when counting
 
@@ -116,6 +117,12 @@ int countDirection = 0;
 int nextDigit = 0;
 unsigned long lastShownAt = 0;
 
+// Continuous movement: 1 = clockwise, -1 = counterclockwise.
+const int HOUR_SPIN   = -1;
+const int MINUTE_SPIN = 1;
+bool spinning = false;
+unsigned long lastSpinStepAt = 0;
+
 // ---------------------------------------------------------------- Motor output
 
 // Sends one byte to every board. The first byte sent ends up in the LAST board
@@ -145,12 +152,20 @@ void releaseMotors() {
 
 // -------------------------------------------------------------------- Movement
 
-// Moves one hand a single step. clockwise: 1 = clockwise, -1 = counterclockwise.
-void advanceMotor(uint8_t clock, uint8_t motor, int clockwise) {
+// Moves one hand by 1 or 2 half-steps. Positive = clockwise, negative = counterclockwise.
+void advanceMotor(uint8_t clock, uint8_t motor, int steps) {
   phase[clock][motor] =
-      (phase[clock][motor] + DIRECTION[motor] * clockwise + 8) % 8;
+      (phase[clock][motor] + DIRECTION[motor] * steps + 8) % 8;
   position[clock][motor] =
-      (position[clock][motor] + clockwise + STEPS_PER_REV) % STEPS_PER_REV;
+      (position[clock][motor] + steps + STEPS_PER_REV) % STEPS_PER_REV;
+}
+
+// How far a hand should move next, so that it lands with BOTH coils powered.
+// One coil alone is weaker and can make a motor skip. Half-steps are only used
+// to get onto a two-coil position, or to finish on an in-between angle.
+int nextMoveSize(uint8_t clock, uint8_t motor, int stepsLeft) {
+  bool oneCoilOn = phase[clock][motor] % 2 == 1;
+  return (oneCoilOn || stepsLeft == 1) ? 1 : 2;
 }
 
 // Moves all 12 hands at the same time, and returns when all have finished.
@@ -167,15 +182,16 @@ void moveAllHands(int remaining[NUM_CLOCKS][2]) {
     }
     if (!moving) return;
 
-    while (micros() - lastStepAt < STEP_INTERVAL_US) {}
-    lastStepAt += STEP_INTERVAL_US;
+    while (micros() - lastStepAt < MOVE_INTERVAL_US) {}
+    lastStepAt += MOVE_INTERVAL_US;
 
     for (uint8_t clock = 0; clock < NUM_CLOCKS; clock++) {
       for (uint8_t motor = 0; motor < 2; motor++) {
         if (remaining[clock][motor] == 0) continue;
         int clockwise = remaining[clock][motor] > 0 ? 1 : -1;
-        advanceMotor(clock, motor, clockwise);
-        remaining[clock][motor] -= clockwise;
+        int steps = clockwise * nextMoveSize(clock, motor, abs(remaining[clock][motor]));
+        advanceMotor(clock, motor, steps);
+        remaining[clock][motor] -= steps;
       }
     }
     writeMotorOutputs();
@@ -187,6 +203,18 @@ void nudgeHand(uint8_t clock, uint8_t hand, int clockwise) {
   int steps[NUM_CLOCKS][2] = {};
   steps[clock][hand] = clockwise;
   moveAllHands(steps);
+}
+
+// Turns one motor a full clockwise turn by itself.
+// The hand should stop exactly where it started. If it doesn't, it skipped.
+void testMotor(uint8_t clock, uint8_t motor) {
+  Serial.print("Testing clock ");
+  Serial.print(clock + 1);
+  Serial.println(motor == 0 ? " motor A" : " motor B");
+  int steps[NUM_CLOCKS][2] = {};
+  steps[clock][motor] = STEPS_PER_REV;
+  moveAllHands(steps);
+  Serial.println("Done. Is the hand back where it started?");
 }
 
 // Moves every clock straight from where it is now to the given angles.
@@ -241,6 +269,7 @@ void fineTuneZero() {
   Serial.println("  h = hour clockwise    j = hour counterclockwise");
   Serial.println("  m = minute clockwise  n = minute counterclockwise");
   Serial.println("  l = lock all hands    r = release all hands");
+  Serial.println("  a = test motor A (QA-QD)   b = test motor B (QE-QH), one full turn");
   Serial.println("  g = start");
   Serial.println("Clock 1 chosen");
 
@@ -264,6 +293,8 @@ void fineTuneZero() {
       case 'j': nudgeHand(clock, HOUR_HAND, -1);   break;
       case 'm': nudgeHand(clock, MINUTE_HAND, 1);  break;
       case 'n': nudgeHand(clock, MINUTE_HAND, -1); break;
+      case 'a': testMotor(clock, 0); break;
+      case 'b': testMotor(clock, 1); break;
       case 'l': writeMotorOutputs(); Serial.println("Locked");   break;
       case 'r': releaseMotors();     Serial.println("Released"); break;
       case 'g': done = true; break;
@@ -282,7 +313,8 @@ void printCommands() {
   Serial.println("Type a command:");
   Serial.println("  0-9 = show that number");
   Serial.println("  u = count up 0 to 9   d = count down 9 to 0");
-  Serial.println("  s = stop counting     z = all hands to 12");
+  Serial.println("  c = move all clocks continuously");
+  Serial.println("  s = stop              z = all hands to 12");
 }
 
 void setup() {
@@ -304,7 +336,31 @@ void setup() {
 
 // ------------------------------------------------------------------- Main loop
 
+// Keeps all 12 hands turning until another command is typed.
+void startSpin() {
+  countDirection = 0;
+  spinning = true;
+  lastSpinStepAt = micros();
+  Serial.println("Moving continuously. Type s to stop.");
+}
+
+// Moves every hand whenever the next move is due.
+void updateSpin() {
+  if (!spinning) return;
+  if (micros() - lastSpinStepAt < MOVE_INTERVAL_US) return;
+  lastSpinStepAt += MOVE_INTERVAL_US;
+
+  for (uint8_t clock = 0; clock < NUM_CLOCKS; clock++) {
+    advanceMotor(clock, HOUR_HAND,
+                 HOUR_SPIN * nextMoveSize(clock, HOUR_HAND, 2));
+    advanceMotor(clock, MINUTE_HAND,
+                 MINUTE_SPIN * nextMoveSize(clock, MINUTE_HAND, 2));
+  }
+  writeMotorOutputs();
+}
+
 void startCount(int firstDigit, int direction) {
+  spinning = false;
   nextDigit = firstDigit;
   countDirection = direction;
   lastShownAt = millis() - HOLD_DURATION_MS;  // Show the first number right away
@@ -327,7 +383,8 @@ void updateCount() {
 
 void handleCommand(char key) {
   if (key >= '0' && key <= '9') {
-    countDirection = 0;  // Typing a number stops any count
+    countDirection = 0;  // Typing a number stops any count or spin
+    spinning = false;
     showDigit(key - '0');
     return;
   }
@@ -335,8 +392,9 @@ void handleCommand(char key) {
   switch (key) {
     case 'u': startCount(0, 1);  break;
     case 'd': startCount(9, -1); break;
-    case 's': countDirection = 0; Serial.println("Stopped"); break;
-    case 'z': countDirection = 0; goHome(); break;
+    case 'c': startSpin(); break;
+    case 's': countDirection = 0; spinning = false; Serial.println("Stopped"); break;
+    case 'z': countDirection = 0; spinning = false; goHome(); break;
     case '\n':
     case '\r':
     case ' ': break;
@@ -344,8 +402,10 @@ void handleCommand(char key) {
   }
 }
 
-// Anything typed while the hands are moving is handled when the move finishes.
+// Anything typed while the hands are moving to a number is handled when the move
+// finishes. Continuous movement responds right away.
 void loop() {
   while (Serial.available() > 0) handleCommand(Serial.read());
   updateCount();
+  updateSpin();
 }
